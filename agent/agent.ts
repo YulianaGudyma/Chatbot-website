@@ -56,6 +56,11 @@ async function main(): Promise<void> {
   const reporter = new TestReporter(persona);
 
   reporter.info(`Generated persona ${persona.name}`, undefined, persona);
+  if (openai) {
+    reporter.info("OpenAI mode enabled for persona and decisions.");
+  } else {
+    reporter.warn("OPENAI_API_KEY missing; running in local fallback mode.");
+  }
 
   const browser = await chromium.launch({
     headless: process.env.HEADLESS !== "false",

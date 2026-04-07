@@ -15,7 +15,7 @@ import type { Persona, ProgramRecommendation, ScenarioResult, ScenarioStatus } f
 
 interface ScenarioEnvironment {
   page: Page;
-  openai: OpenAI;
+  openai: OpenAI | null;
   persona: Persona;
   reporter: TestReporter;
   directories: {
@@ -474,8 +474,11 @@ export async function registerNewAccount(env: ScenarioEnvironment): Promise<void
   const passwordFilled = await fillField(env.page, ["password", "losenord", "lösenord"], env.persona.password);
   const nameFilled = await fillField(env.page, ["name", "namn", "full-name", "full_name"], env.persona.name);
 
-  if (!emailFilled || !passwordFilled || !nameFilled) {
-    throw new Error("Could not fill the registration form.");
+  if (!emailFilled || !passwordFilled) {
+    throw new Error("Could not fill the registration form email/password fields.");
+  }
+  if (!nameFilled) {
+    env.reporter.info("No name field in registration form; continuing without it.", "Registration");
   }
 
   const submitted = await clickByTextPatterns(env, [

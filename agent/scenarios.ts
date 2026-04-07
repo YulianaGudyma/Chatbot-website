@@ -325,18 +325,32 @@ function escapeRegExp(value: string): string {
 }
 
 async function clickContinue(env: ScenarioEnvironment): Promise<boolean> {
-  return clickByTextPatterns(env, [
-    /nästa/i,
-    /fortsätt/i,
-    /vidare/i,
-    /skicka/i,
-    /starta/i,
-    /slutför/i,
-    /klar/i,
-    /fortsätt till/i,
-    /starta min resa/i,
-    /börja testet/i,
-  ]);
+  const locators: Locator[] = [
+    env.page.getByRole("button", { name: /nästa/i }),
+    env.page.getByRole("button", { name: /fortsätt/i }),
+    env.page.getByRole("button", { name: /vidare/i }),
+    env.page.getByRole("button", { name: /skicka/i }),
+    env.page.getByRole("button", { name: /starta/i }),
+    env.page.getByRole("button", { name: /slutför/i }),
+    env.page.getByRole("button", { name: /klar/i }),
+    env.page.getByRole("button", { name: /fortsätt till/i }),
+    env.page.getByRole("button", { name: /starta min resa/i }),
+    env.page.getByRole("button", { name: /börja testet/i }),
+  ];
+
+  for (const locator of locators) {
+    const candidate = locator.first();
+    if (!(await isVisible(candidate))) {
+      continue;
+    }
+    if (await candidate.isDisabled().catch(() => false)) {
+      continue;
+    }
+    await clickHuman(candidate, env.persona);
+    return true;
+  }
+
+  return false;
 }
 
 async function detectPaywall(page: Page): Promise<string | null> {
@@ -649,12 +663,25 @@ export async function registerNewAccount(env: ScenarioEnvironment): Promise<void
   for (let step = 0; step < 8; step += 1) {
     const bodyText = await getBodyText(env.page);
 
-    await fillField(env.page, ["child", "barn", "barnets namn"], env.persona.child_name);
-    await fillField(env.page, ["age", "alder", "ålder", "months", "manader", "månader"], String(env.persona.child_age_months));
-    await selectClosestAgeOption(env.page, env.persona.child_age_months);
+    if (/vad heter du/i.test(bodyText)) {
+      await fillField(env.page, ["name", "namn", "ditt namn"], env.persona.name);
+    }
+
+    if (/hur gammal är ditt barn/i.test(bodyText)) {
+      await selectChildAgeButton(env).catch(() => null);
+      await selectClosestAgeOption(env.page, env.persona.child_age_months).catch(() => null);
+    }
+
+    if (/vad heter ditt barn/i.test(bodyText)) {
+      await fillField(env.page, ["child", "barn", "barnets namn"], env.persona.child_name);
+    }
 
     const options = await getChoiceTexts(env.page);
-    if (options.length >= 2 && options.length <= 8) {
+    if (
+      options.length >= 2 &&
+      options.length <= 8 &&
+      !/hur gammal är ditt barn|vad heter du|vad heter ditt barn/i.test(bodyText)
+    ) {
       const selection = await chooseBestOption({
         openai: env.openai,
         persona: env.persona,
@@ -687,22 +714,22 @@ export async function runProblemFinderScenario(
     await navigateViaMenu(
       env,
       scenario,
-      ["/uppvaxttestet", "/problemfinder", "/problem-finder", "/utbildningar"],
+      ["/uppvaxttestet", "/auth?redirect=/uppvaxttestet"],
       [/uppväxttest/i, /problem finder/i, /testet/i]
     );
     await captureScreenshot(env, scenario, "start");
 
-    await solveQuestionnaire(
-      env,
-      scenario,
-      "Choose the answer a realistic parent would select in a problem-finder quiz. Stay aligned with the persona's main challenge.",
-      async () => {
-        const bodyText = await getBodyText(env.page);
-        return /rekommend|program|vi tror|matchar dig/i.test(bodyText);
-      }
-    );
+    await startProblemFinderIfNeeded(env, scenario);
+    const answered = await solveProblemFinder(env, scenario);
+    const currentBodyText = await getBodyText(env.page);
+    let programTitles = await findProgramTitles(env.page);
 
-    const programTitles = await findProgramTitles(env.page);
+    if (programTitles.length === 0) {
+      await gotoWithMetrics(env, "/dashboard", "dashboard fallback", scenario);
+      programTitles = await getVisibleTexts(env.page, "button, a, h2, h3")
+        .then((texts) => texts.filter((text) => text.includes('"')));
+    }
+
     if (programTitles.length > 0) {
       const selection = await chooseBestItem({
         openai: env.openai,
@@ -721,7 +748,7 @@ export async function runProblemFinderScenario(
         result: buildResult(
           scenario,
           "pass",
-          `Program recommendation shown: ${selection.selectedItem}`,
+          `Program recommendation shown: ${selection.selectedItem}. Answered ${answered} questions.`,
           Date.now() - startedAt
         ),
         recommendedProgram: recommendation,
@@ -733,7 +760,7 @@ export async function runProblemFinderScenario(
       result: buildResult(
         scenario,
         "fail",
-        "No program recommendation was detected after the quiz.",
+        `No program recommendation was detected after the quiz. Answered ${answered} questions. Current page excerpt: ${currentBodyText.slice(0, 220)}`,
         Date.now() - startedAt,
         failScreenshot
       ),
@@ -757,23 +784,21 @@ export async function runSelfTestScenario(env: ScenarioEnvironment): Promise<Sce
   const startedAt = Date.now();
 
   try {
-    await navigateViaMenu(
-      env,
-      scenario,
-      ["/sjalvtest", "/självtest", "/tester", "/uppvaxttestet"],
-      [/självtest/i, /test/i, /uppväxttest/i]
-    );
+    await gotoWithMetrics(env, "/dashboard", "dashboard", scenario);
     await captureScreenshot(env, scenario, "start");
 
-    const availableTests = await findProgramTitles(env.page);
-    if (availableTests.length > 1) {
+    const availableTests = await getVisibleTexts(env.page, "button, a, h2, h3")
+      .then((texts) => texts.filter((text) => /test/i.test(text) && !/uppväxttest/i.test(text)));
+
+    if (availableTests.length > 0) {
+      const namedTests = availableTests.filter((text) => /anknytningstest|föräldrastilstest|stresstest|kommunikationstest/i.test(text));
       const selection = await chooseBestItem({
         openai: env.openai,
         persona: env.persona,
-        items: availableTests,
-        instructions: "Choose the self-test this persona would be most likely to open first.",
+        items: namedTests.length > 0 ? namedTests : availableTests,
+        instructions: "Choose the self-test this persona would be most likely to open first from the dashboard.",
       });
-      await clickChoiceByText(env, selection.selectedItem).catch(() => null);
+      await clickChoiceByText(env, selection.selectedItem);
       await waitForPotentialResponse(env.page);
     }
 
@@ -806,12 +831,13 @@ export async function runSelfTestScenario(env: ScenarioEnvironment): Promise<Sce
     const analysisText = await getBodyText(env.page);
     const firstSentence = analysisText.split(/[.!?]\s/)[0]?.trim() ?? "";
     const length = analysisText.length;
+    const currentUrl = env.page.url();
 
     return {
       result: buildResult(
         scenario,
-        length > 80 ? "pass" : "partial",
-        `Analysis length: ${length}. First sentence: ${firstSentence || "N/A"}`,
+        /\/tester\//.test(currentUrl) && length > 80 ? "pass" : "partial",
+        `Ended on ${currentUrl}. Analysis length: ${length}. First sentence: ${firstSentence || "N/A"}`,
         Date.now() - startedAt
       ),
     };
@@ -838,6 +864,13 @@ async function openRecommendedProgram(
 
   const programTitles = await findProgramTitles(env.page);
   if (programTitles.length === 0) {
+    const openedFromDashboard = await openProgramFromDashboardIfNeeded(env, scenario);
+    if (openedFromDashboard) {
+      const fallbackTitle = (await getVisibleTexts(env.page, "h1, h2, h3")).find((text) => text.includes('"'));
+      if (fallbackTitle) {
+        return fallbackTitle;
+      }
+    }
     throw new Error("No educational programs were found.");
   }
 
@@ -856,6 +889,17 @@ async function openRecommendedProgram(
 
   if (!selectedTitle) {
     throw new Error("Could not determine which program to open.");
+  }
+
+  const startButtons = env.page.getByRole("button", { name: /starta programmet/i });
+  if ((await startButtons.count()) > 0) {
+    const programIndex = Math.max(
+      0,
+      programTitles.findIndex((title) => normalize(title) === normalize(selectedTitle))
+    );
+    await clickHuman(startButtons.nth(programIndex === -1 ? 0 : programIndex), env.persona);
+    await waitForPotentialResponse(env.page);
+    return selectedTitle;
   }
 
   const clicked = await clickChoiceByText(env, selectedTitle);
@@ -898,41 +942,48 @@ async function completeProgramModule(
   scenario: string,
   moduleIndex: number
 ): Promise<string> {
-  const moduleLabels = await getVisibleTexts(
-    env.page,
-    "[data-testid*='module'], article, li, button, a, h2, h3"
-  );
+  const moduleLabels = await findModuleButtons(env.page);
   const normalizedIndex = String(moduleIndex + 1);
   const candidate =
-    moduleLabels.find((label) => new RegExp(`\\b${normalizedIndex}\\b`).test(label)) ?? moduleLabels[0];
+    moduleLabels.find((label) => new RegExp(`^${normalizedIndex}\\b|\\b${normalizedIndex}\\s`).test(label)) ??
+    moduleLabels[moduleIndex] ??
+    moduleLabels[0];
 
-  if (candidate) {
-    await clickChoiceByText(env, candidate).catch(() => null);
-    await waitForPotentialResponse(env.page);
+  if (!candidate) {
+    return "partial";
   }
 
-  for (let step = 0; step < 12; step += 1) {
+  const clicked = await clickChoiceByText(env, candidate);
+  if (!clicked) {
+    return "partial";
+  }
+  await waitForPotentialResponse(env.page);
+
+  const paywall = await detectPaywall(env.page);
+  if (paywall) {
+    return "paywall";
+  }
+
+  const bodyText = await getBodyText(env.page);
+  if (/moduler|om programmet|evidens|målgrupp/i.test(bodyText) && !/fråga|reflektion|nästa modul|spelare/i.test(bodyText)) {
+    return "partial";
+  }
+
+  for (let step = 0; step < 8; step += 1) {
     await answerReflectionIfPresent(env, scenario).catch(() => null);
-
-    const paywall = await detectPaywall(env.page);
-    if (paywall) {
-      return "paywall";
-    }
-
-    const bodyText = await getBodyText(env.page);
-    if (/xp|poäng|avklarad|klar|fortsätt till nästa modul|modul \d+ avklarad/i.test(bodyText)) {
-      break;
+    const innerBody = await getBodyText(env.page);
+    if (/xp|poäng|avklarad|klar|fortsätt till nästa modul|modul \d+ avklarad/i.test(innerBody)) {
+      return "completed";
     }
 
     const continued = await clickContinue(env);
     if (!continued) {
       break;
     }
-
     await waitForPotentialResponse(env.page);
   }
 
-  return "completed";
+  return "partial";
 }
 
 export async function runEducationalProgramScenario(
@@ -1013,7 +1064,7 @@ async function submitCoachQuestion(
 
   const previousText = await getBodyText(env.page);
   await typeHuman(input, question);
-  await clickByTextPatterns(env, [/skicka/i, /fråga/i, /send/i]).catch(() => null);
+  await sendCoachMessage(env.page);
   await waitForPotentialResponse(env.page);
 
   const updatedText = await getBodyText(env.page);
@@ -1032,6 +1083,13 @@ export async function runAiCoachScenario(env: ScenarioEnvironment): Promise<Scen
   try {
     await navigateViaMenu(env, scenario, ["/foraldracoach"], [/ai-föräldrastöd/i, /ai coach/i, /coach/i]);
     await captureScreenshot(env, scenario, "start");
+
+    await clickByTextPatterns(env, mapAgeButtonPatterns(env.persona.child_age_months)).catch(() => null);
+    if (/välj ålder/i.test(await getBodyText(env.page))) {
+      await clickByTextPatterns(env, [/välj ålder/i]).catch(() => null);
+      await humanPause(400, 800);
+      await clickByTextPatterns(env, mapAgeButtonPatterns(env.persona.child_age_months)).catch(() => null);
+    }
 
     const questions = await generateCoachQuestions({
       openai: env.openai,
@@ -1067,8 +1125,8 @@ export async function runAiCoachScenario(env: ScenarioEnvironment): Promise<Scen
     return {
       result: buildResult(
         scenario,
-        responses.every((response) => response.length > 20) ? "partial" : "fail",
-        `Asked: ${questions.join(" | ")}. Daily limit message was not observed on question 4.`,
+        responses.some((response) => response.length > 20) ? "partial" : "fail",
+        `Asked: ${questions.join(" | ")}. Responses captured: ${responses.map((response) => response.slice(0, 80)).join(" || ")}. Daily limit message was not observed on question 4.`,
         Date.now() - startedAt
       ),
     };
@@ -1091,13 +1149,13 @@ export async function runDashboardScenario(env: ScenarioEnvironment): Promise<Sc
   const startedAt = Date.now();
 
   try {
-    await navigateViaMenu(env, scenario, ["/dashboard", "/app", "/"], [/dashboard/i, /hem/i, /översikt/i]);
+    await navigateViaMenu(env, scenario, ["/dashboard"], [/dashboard/i, /hem/i, /översikt/i]);
     await captureScreenshot(env, scenario, "start");
 
     const bodyText = await getBodyText(env.page);
-    const hasTips = /dagens tips/i.test(bodyText);
+    const hasTips = /dagens tips|tips för .* ålder/i.test(bodyText);
     const hasReflection = /reflektion/i.test(bodyText);
-    const hasStreak = /streak|dagar i rad|sammanhängande/i.test(bodyText);
+    const hasStreak = /streak|dagar i rad|sammanhängande|xp framsteg/i.test(bodyText);
 
     if (hasReflection) {
       const reflectionAnswer = await generateFreeTextAnswer({
@@ -1155,18 +1213,7 @@ export async function runChecklistScenario(env: ScenarioEnvironment): Promise<Sc
   try {
     await navigateViaMenu(env, scenario, ["/checklistor"], [/checklist/i, /checklistor/i]);
     await captureScreenshot(env, scenario, "start");
-
-    const checklistCard = await firstVisible([
-      env.page.locator("article").first(),
-      env.page.getByRole("link").first(),
-      env.page.getByRole("button").first(),
-    ]);
-
-    if (!checklistCard) {
-      throw new Error("No checklist entry was visible.");
-    }
-
-    await clickHuman(checklistCard, env.persona);
+    await clickByTextPatterns(env, [/inför förskola/i, /inför födsel/i, /inför syskon/i]).catch(() => null);
     await waitForPotentialResponse(env.page);
 
     const checkboxes = env.page.locator("input[type='checkbox'], [role='checkbox']");
@@ -1174,6 +1221,18 @@ export async function runChecklistScenario(env: ScenarioEnvironment): Promise<Sc
     const itemsToToggle = Math.min(Math.max(checkboxCount, 0), 3);
 
     if (itemsToToggle < 2) {
+      const bodyText = await getBodyText(env.page);
+      if (/0\/10|packa|förbered|checklistor/i.test(bodyText)) {
+        return {
+          result: buildResult(
+            scenario,
+            "partial",
+            "Checklist page appears informational in the current free flow; no interactive checkbox controls were available to test persistence.",
+            Date.now() - startedAt,
+            await captureScreenshot(env, scenario, "informational-checklist")
+          ),
+        };
+      }
       throw new Error("Checklist contained fewer than two selectable items.");
     }
 

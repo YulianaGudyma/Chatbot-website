@@ -334,6 +334,8 @@ async function clickContinue(env: ScenarioEnvironment): Promise<boolean> {
     /slutför/i,
     /klar/i,
     /fortsätt till/i,
+    /starta min resa/i,
+    /börja testet/i,
   ]);
 }
 
@@ -357,6 +359,155 @@ async function detectPaywall(page: Page): Promise<string | null> {
 async function waitForPotentialResponse(page: Page): Promise<void> {
   await page.waitForTimeout(randomInt(1_500, 3_000));
   await page.waitForLoadState("networkidle", { timeout: 5_000 }).catch(() => null);
+}
+
+async function visibleTextarea(page: Page): Promise<Locator | null> {
+  return firstVisible([
+    page.locator("textarea"),
+    page.getByRole("textbox"),
+    page.locator("input[type='text']"),
+  ]);
+}
+
+function mapAgeButtonPatterns(targetMonths: number): RegExp[] {
+  if (targetMonths < 6) {
+    return [/0–6 månader|0-6 månader/i];
+  }
+  if (targetMonths < 12) {
+    return [/6–12 månader|6-12 månader/i];
+  }
+  if (targetMonths < 24) {
+    return [/1–2 år|1-2 år/i];
+  }
+  if (targetMonths < 36) {
+    return [/2–3 år|2-3 år/i];
+  }
+  if (targetMonths < 48) {
+    return [/3–4 år|3-4 år/i, /3–5 år|3-5 år/i];
+  }
+  if (targetMonths < 60) {
+    return [/4–5 år|4-5 år/i, /3–5 år|3-5 år/i];
+  }
+  return [/3–5 år|3-5 år/i, /4–5 år|4-5 år/i];
+}
+
+async function selectChildAgeButton(env: ScenarioEnvironment): Promise<boolean> {
+  const patterns = mapAgeButtonPatterns(env.persona.child_age_months);
+  return clickByTextPatterns(env, patterns);
+}
+
+async function startProblemFinderIfNeeded(env: ScenarioEnvironment, scenario: string): Promise<void> {
+  const bodyText = await getBodyText(env.page);
+  if (/fråga 1 av|del 1|textarea/i.test(bodyText) || (await env.page.locator("textarea").count()) > 0) {
+    return;
+  }
+
+  await clickByTextPatterns(env, [/starta testet/i, /börja testet/i, /starta uppväxttestet/i]).catch(
+    () => null
+  );
+  await waitForPotentialResponse(env.page);
+  env.reporter.info("Started Problem Finder test", scenario);
+}
+
+async function answerFreeTextQuestion(
+  env: ScenarioEnvironment,
+  scenario: string,
+  questionPrompt: string
+): Promise<boolean> {
+  const input = await visibleTextarea(env.page);
+  if (!input) {
+    return false;
+  }
+
+  const answer = await generateFreeTextAnswer({
+    openai: env.openai,
+    persona: env.persona,
+    prompt: questionPrompt,
+    instructions:
+      "Answer the parenting reflection question in Swedish as this persona. Mention believable lived experience, keep it specific, and sound natural rather than clinical.",
+    maxSentences: 4,
+  });
+
+  await typeHuman(input, answer);
+  env.reporter.info(`Submitted free-text answer: ${answer.slice(0, 180)}`, scenario);
+  return true;
+}
+
+async function solveProblemFinder(env: ScenarioEnvironment, scenario: string): Promise<number> {
+  let answered = 0;
+
+  for (let step = 0; step < 16; step += 1) {
+    const bodyText = await getBodyText(env.page);
+    if (/rekommend|personliga rekommendationer|dina analyser|resultat/i.test(bodyText)) {
+      break;
+    }
+
+    const questionPrompt = await getQuestionContext(env.page);
+    const answeredFreeText = await answerFreeTextQuestion(env, scenario, questionPrompt);
+    if (answeredFreeText) {
+      answered += 1;
+    } else {
+      const selection = await chooseFromVisibleOptions(
+        env,
+        scenario,
+        "Choose the answer a realistic parent would select in the Uppväxttest."
+      );
+      if (selection && (await clickChoiceByText(env, selection.selectedOption))) {
+        answered += 1;
+      }
+    }
+
+    const continued = await clickContinue(env);
+    if (!continued) {
+      break;
+    }
+    await waitForPotentialResponse(env.page);
+  }
+
+  return answered;
+}
+
+async function openProgramFromDashboardIfNeeded(env: ScenarioEnvironment, scenario: string): Promise<boolean> {
+  await gotoWithMetrics(env, "/dashboard", "dashboard", scenario);
+  const candidateTexts = await getVisibleTexts(env.page, "button, a, h2, h3, article");
+  const programs = candidateTexts.filter((text) => text.includes('"'));
+  if (programs.length === 0) {
+    return false;
+  }
+
+  const choice = await chooseBestItem({
+    openai: env.openai,
+    persona: env.persona,
+    items: programs,
+    instructions:
+      "Choose the recommended educational program the persona would most likely open first from the dashboard.",
+  });
+
+  const clicked = await clickChoiceByText(env, choice.selectedItem);
+  if (clicked) {
+    await waitForPotentialResponse(env.page);
+  }
+  return clicked;
+}
+
+async function findModuleButtons(page: Page): Promise<string[]> {
+  const buttonTexts = await getVisibleTexts(page, "button, a, h2, h3, li");
+  return buttonTexts.filter((text) => /^\d+\s/.test(text) || /min$/i.test(text));
+}
+
+async function sendCoachMessage(page: Page): Promise<void> {
+  const sendButton = await firstVisible([
+    page.getByRole("button", { name: /skicka|send|fråga/i }),
+    page.locator("button[type='submit']"),
+    page.locator("button").filter({ has: page.locator("svg") }),
+  ]);
+
+  if (sendButton && !(await sendButton.isDisabled().catch(() => false))) {
+    await sendButton.click({ timeout: 10_000 }).catch(() => null);
+    return;
+  }
+
+  await page.keyboard.press("Enter");
 }
 
 async function chooseFromVisibleOptions(
